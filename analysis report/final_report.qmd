@@ -1,0 +1,439 @@
+---
+title: "Heterogeneity in the Association Between PD-L1 Positivity and 
+Overall Survival in NSCLC:
+Effect Modification by Tumor Mutational Burden in the MSK-CHORD 2024 Real-World Cohort
+"
+author: "Yile Zhu"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+    df-print: paged
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r}
+# Reproducibility
+set.seed(629)
+options(stringsAsFactors = FALSE)
+
+# Packages
+library(data.table)
+library(survival)
+library(survminer)
+```
+
+## 1. Overview
+
+This report investigates whether **tumor mutational burden (TMB)** modifies the association between **PD-L1 positivity** and **overall survival (OS)** among NSCLC patients in the **MSK-CHORD 2024** real-world cohort.
+
+**Primary analysis**: complete-case PD-L1 (Yes/No) + valid OS time.  
+**Sensitivity**: PD-L1 as *No / Yes / Missing*.  
+**Extensions**: metastatic burden/site adjustment, LUAD vs LUSC stratification, PD-L1 missingness logistic model, and pre-specified driver gene analyses (STK11, KEAP1, KRAS, TP53, EGFR).
+
+## 2. Data loading (from GitHub) or local fallback
+
+> If your course requires reading directly from GitHub, set `use_github <- TRUE` and update `base_url`.
+> Otherwise, set `use_github <- FALSE` and update `datadir` to your local folder.
+
+```{r}
+use_github <- TRUE
+
+# Read directly from GitHub (recommended for reproducibility checks)
+# Replace with repo path that hosts the MSK-CHORD text files.
+# Example:
+# base_url <- "https://media.githubusercontent.com/media/ZYLwayne/Biostat629_Final-reproducibility-report/main/public/msk_chord_2024/"
+base_url <- "https://media.githubusercontent.com/media/ZYLwayne/Biostat629_Final-reproducibility-report/main/public/msk_chord_2024/"
+
+read_cbio <- function(fname, skip4 = FALSE){
+  if (use_github) {
+    url <- paste0(base_url, fname)
+    if (skip4) fread(url, skip = 4) else fread(url)
+  } else {
+    fp <- file.path(datadir, fname)
+    if (skip4) fread(fp, skip = 4) else fread(fp)
+  }
+}
+
+clin_patient <- read_cbio("data_clinical_patient.txt", skip4 = TRUE)
+clin_sample  <- read_cbio("data_clinical_sample.txt",  skip4 = TRUE)
+muta <- read_cbio("data_mutations.txt")
+cna  <- read_cbio("data_cna.txt")
+sv   <- read_cbio("data_sv.txt")
+
+# Quick checks
+table(clin_patient$OS_STATUS, useNA="ifany")
+table(clin_sample$PDL1_POSITIVE, useNA="ifany")
+summary(clin_patient$OS_MONTHS)
+```
+
+## 3. Build analytic cohort
+
+### 3.1 Select a representative sample per patient
+
+Rule: highest `TUMOR_PURITY`, tie-breaker highest `SAMPLE_COVERAGE`.
+
+```{r}
+setDT(clin_patient); setDT(clin_sample)
+
+clin_sample_rep <- clin_sample[order(PATIENT_ID, -TUMOR_PURITY, -SAMPLE_COVERAGE)]
+clin_sample_rep <- clin_sample_rep[, .SD[1], by = PATIENT_ID]
+
+dat <- merge(clin_patient, clin_sample_rep, by="PATIENT_ID", all=FALSE)
+```
+
+### 3.2 Restrict to NSCLC and define survival variables
+
+```{r}
+nsclc <- dat[
+  grepl("NSCLC", CANCER_TYPE_DETAILED, ignore.case=TRUE) |
+    grepl("LUAD|LUSC", ONCOTREE_CODE, ignore.case=TRUE)
+]
+
+# Survival
+nsclc[, event := as.integer(OS_STATUS == "1:DECEASED")]
+nsclc[, time  := as.numeric(OS_MONTHS)]
+
+# PD-L1: Yes/No → 1/0, else NA
+nsclc[, pdl1 := fifelse(PDL1_POSITIVE=="Yes", 1L,
+                        fifelse(PDL1_POSITIVE=="No",  0L, NA_integer_))]
+
+# TMB: log transform for skewness
+nsclc[, tmb_log := log1p(as.numeric(TMB_NONSYNONYMOUS))]
+
+# Primary complete-case analysis dataset
+ana <- nsclc[!is.na(pdl1) & !is.na(time) & time > 0]
+
+# Extended dataset for missingness analyses (keep all PD-L1; valid time)
+ana2 <- nsclc[!is.na(time) & time > 0]
+
+c(n_primary = nrow(ana), deaths_primary = sum(ana$event==1),
+  n_sensitivity = nrow(ana2), deaths_sensitivity = sum(ana2$event==1))
+```
+
+## 4. Baseline characteristics (Table 1)
+
+```{r}
+tab1 <- ana[, .(
+  n = .N,
+  deaths = sum(event==1),
+  mean_age = mean(CURRENT_AGE_DEID, na.rm=TRUE),
+  male_pct = mean(GENDER=="Male", na.rm=TRUE),
+  stage4_pct = mean(STAGE_HIGHEST_RECORDED=="Stage 4", na.rm=TRUE),
+  tmb_median = median(TMB_NONSYNONYMOUS, na.rm=TRUE)
+), by = pdl1]
+
+tab1
+```
+
+## 5. Primary analyses
+
+### 5.1 Kaplan–Meier by PD-L1 (Figure 1)
+
+```{r}
+dir.create("outputs/figures", recursive=TRUE, showWarnings=FALSE)
+
+fit_km <- survfit(Surv(time, event) ~ pdl1, data=ana)
+p1 <- ggsurvplot(
+  fit_km, data=ana,
+  risk.table=TRUE, pval=TRUE,
+  xlab="Months", ylab="Overall survival probability",
+  legend.labs=c("PD-L1 No","PD-L1 Yes")
+)
+p1
+ggsave("outputs/figures/figure1_km_pdl1.png", plot=p1$plot, width=7, height=6, dpi=300)
+```
+
+### 5.2 Cox main effect (PD-L1) and interaction model (PD-L1 × TMB)
+
+```{r}
+fit_main <- coxph(
+  Surv(time, event) ~ pdl1 + CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED,
+  data = ana
+)
+summary(fit_main)
+
+fit_int <- coxph(
+  Surv(time, event) ~ pdl1 * scale(tmb_log) + CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED,
+  data = ana
+)
+summary(fit_int)
+```
+
+### 5.3 Stratified KM by High/Low TMB × PD-L1 (Figure 2)
+
+```{r}
+cut <- median(ana$tmb_log, na.rm=TRUE)
+ana[, tmb_group := ifelse(tmb_log >= cut, "High TMB", "Low TMB")]
+ana[, group4 := paste0(tmb_group, " & PD-L1 ", ifelse(pdl1==1,"Yes","No"))]
+
+fit_km4 <- survfit(Surv(time, event) ~ group4, data=ana)
+p2 <- ggsurvplot(
+  fit_km4, data=ana,
+  risk.table=TRUE, pval=TRUE,
+  xlab="Months", ylab="Overall survival probability"
+)
+p2
+ggsave("outputs/figures/figure2_km_tmb_pdl1.png", plot=p2$plot, width=7.5, height=6, dpi=300)
+```
+
+### 5.4 HR(PD-L1) across TMB from the interaction model (Figure 3)
+
+```{r}
+b <- coef(fit_int)
+beta_pdl1 <- b["pdl1"]
+beta_int  <- b["pdl1:scale(tmb_log)"]
+
+tmb_seq <- seq(quantile(ana$tmb_log,0.05), quantile(ana$tmb_log,0.95), length.out=100)
+tmb_scaled <- (tmb_seq - mean(ana$tmb_log))/sd(ana$tmb_log)
+
+hr_seq <- exp(beta_pdl1 + beta_int * tmb_scaled)
+
+png("outputs/figures/figure3_hr_vs_tmb.png", width=1600, height=1200, res=200)
+plot(tmb_seq, hr_seq, type="l",
+     xlab="log(1 + TMB_NONSYNONYMOUS)", ylab="HR of PD-L1 Yes vs No")
+abline(h=1, lty=2)
+dev.off()
+```
+
+## 6. Model diagnostics
+
+```{r}
+cox.zph(fit_main)
+cox.zph(fit_int)
+```
+
+## 7. Sensitivity analysis: PD-L1 as No / Yes / Missing
+
+```{r}
+ana2[, pdl1_cat := fifelse(PDL1_POSITIVE=="Yes", "Yes",
+                           fifelse(PDL1_POSITIVE=="No",  "No",  "Missing"))]
+ana2[, pdl1_cat := factor(pdl1_cat, levels=c("No","Yes","Missing"))]
+
+fit_miss <- coxph(
+  Surv(time, event) ~ pdl1_cat * scale(tmb_log) + CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED,
+  data = ana2
+)
+summary(fit_miss)
+```
+
+## 8. Extension analyses
+
+### 8.1 Extension 1: metastatic burden and metastatic sites adjustment
+
+```{r}
+to01 <- function(x){
+  if (is.numeric(x)) return(as.integer(x > 0))
+  x <- as.character(x)
+  x <- trimws(tolower(x))
+  as.integer(x %in% c("yes","y","true","1","present","positive"))
+}
+
+mets_vars <- c("BONE","LIVER","CNS_BRAIN","PLEURA","LYMPH_NODES",
+               "ADRENAL_GLANDS","INTRA_ABDOMINAL","OTHER","LUNG")
+mets_vars <- mets_vars[mets_vars %in% names(ana)]
+
+for(v in mets_vars){
+  ana[, (v) := to01(get(v))]
+}
+ana[, met_count := rowSums(.SD, na.rm=TRUE), .SDcols = mets_vars]
+
+fit_int_base <- coxph(Surv(time, event) ~ pdl1*scale(tmb_log) +
+                        CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED,
+                      data = ana)
+
+fit_int_metcount <- coxph(Surv(time, event) ~ pdl1*scale(tmb_log) + met_count +
+                            CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED,
+                          data = ana)
+
+rhs_sites <- paste(mets_vars, collapse = " + ")
+fit_int_metsites <- coxph(
+  as.formula(paste0("Surv(time,event) ~ pdl1*scale(tmb_log) + ",
+                    rhs_sites,
+                    " + CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED")),
+  data = ana
+)
+
+extract_int <- function(fit){
+  s <- summary(fit)
+  rn <- rownames(s$coefficients)
+  idx <- which(rn == "pdl1:scale(tmb_log)")
+  data.table(
+    HR  = exp(s$coefficients[idx,"coef"]),
+    LCL = s$conf.int[idx,"lower .95"],
+    UCL = s$conf.int[idx,"upper .95"],
+    p   = s$coefficients[idx,"Pr(>|z|)"]
+  )
+}
+
+rbind(
+  cbind(model="Base", extract_int(fit_int_base)),
+  cbind(model="+ met_count", extract_int(fit_int_metcount)),
+  cbind(model="+ metastatic sites", extract_int(fit_int_metsites))
+)
+```
+
+### 8.2 Extension 2: LUAD vs LUSC stratification
+
+```{r}
+ana[, hist := fifelse(grepl("^LUAD$", ONCOTREE_CODE, ignore.case=TRUE), "LUAD",
+                      fifelse(grepl("^LUSC$", ONCOTREE_CODE, ignore.case=TRUE), "LUSC", NA_character_))]
+table(ana$hist, useNA="ifany")
+
+fit_LUAD <- coxph(Surv(time,event) ~ pdl1*scale(tmb_log) +
+                    CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED,
+                  data = ana[hist=="LUAD"])
+
+fit_LUSC <- coxph(Surv(time,event) ~ pdl1*scale(tmb_log) +
+                    CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED,
+                  data = ana[hist=="LUSC"])
+
+rbind(
+  cbind(hist="LUAD", extract_int(fit_LUAD)),
+  cbind(hist="LUSC", extract_int(fit_LUSC))
+)
+
+ana_h <- ana[!is.na(hist)]
+ana_h[, hist := factor(hist, levels=c("LUAD","LUSC"))]
+
+fit_3way <- coxph(Surv(time,event) ~ pdl1*scale(tmb_log)*hist +
+                    CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED,
+                  data = ana_h)
+summary(fit_3way)
+```
+
+### 8.3 Extension 3: PD-L1 missingness logistic regression
+
+```{r}
+setDT(ana2)
+
+mets_vars2 <- c("BONE","LIVER","CNS_BRAIN","PLEURA","LYMPH_NODES",
+                "ADRENAL_GLANDS","INTRA_ABDOMINAL","OTHER","LUNG")
+mets_vars2 <- mets_vars2[mets_vars2 %in% names(ana2)]
+for(v in mets_vars2){
+  ana2[, (v) := to01(get(v))]
+}
+ana2[, met_count := rowSums(.SD, na.rm=TRUE), .SDcols = mets_vars2]
+
+ana2[, pdl1_missing := as.integer(is.na(PDL1_POSITIVE) | PDL1_POSITIVE=="")]
+table(ana2$pdl1_missing)
+
+fit_miss_logit <- glm(
+  pdl1_missing ~ CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED + met_count + scale(tmb_log),
+  data = ana2,
+  family = binomial()
+)
+summary(fit_miss_logit)
+
+or_tab <- data.table(
+  term = names(coef(fit_miss_logit)),
+  OR  = exp(coef(fit_miss_logit)),
+  LCL = exp(coef(fit_miss_logit) - 1.96*sqrt(diag(vcov(fit_miss_logit)))),
+  UCL = exp(coef(fit_miss_logit) + 1.96*sqrt(diag(vcov(fit_miss_logit)))),
+  p   = summary(fit_miss_logit)$coefficients[,4]
+)
+or_tab
+```
+
+### 8.4 Extension 4: pre-specified driver genes (STK11, KEAP1, KRAS, TP53, EGFR)
+
+```{r}
+setDT(muta); setDT(clin_sample)
+
+genes <- c("STK11","KEAP1","KRAS","TP53","EGFR")
+
+gene_col <- if ("Hugo_Symbol" %in% names(muta)) "Hugo_Symbol" else if ("HUGO_SYMBOL" %in% names(muta)) "HUGO_SYMBOL" else NA
+if (is.na(gene_col)) stop("Cannot find gene symbol column in muta (expected Hugo_Symbol).")
+
+samp_col <- if ("SAMPLE_ID" %in% names(muta)) "SAMPLE_ID" else if ("Tumor_Sample_Barcode" %in% names(muta)) "Tumor_Sample_Barcode" else NA
+if (is.na(samp_col)) stop("Cannot find sample id column in muta (expected SAMPLE_ID or Tumor_Sample_Barcode).")
+
+vc_col <- if ("Variant_Classification" %in% names(muta)) "Variant_Classification" else NA
+
+muta_use <- copy(muta)
+if (!is.na(vc_col)) {
+  muta_use <- muta_use[!get(vc_col) %in% c("Silent","Intron","IGR","5'UTR","3'UTR")]
+}
+
+muta_g <- muta_use[get(gene_col) %in% genes,
+                   .(SAMPLE_ID = as.character(get(samp_col)),
+                     GENE = as.character(get(gene_col)))]
+
+gene_by_sample <- dcast(unique(muta_g), SAMPLE_ID ~ GENE, fun.aggregate = length, value.var="GENE")
+for(g in genes){
+  if (!(g %in% names(gene_by_sample))) gene_by_sample[, (g) := 0L]
+  gene_by_sample[, (g) := as.integer(get(g) > 0)]
+}
+
+rep_map <- clin_sample_rep[, .(SAMPLE_ID, PATIENT_ID)]
+gene_by_patient <- merge(rep_map, gene_by_sample, by="SAMPLE_ID", all.x=TRUE)
+for(g in genes){
+  gene_by_patient[is.na(get(g)), (g) := 0L]
+}
+
+ana_gene <- merge(ana, gene_by_patient[, c("PATIENT_ID", genes), with=FALSE],
+                  by="PATIENT_ID", all.x=TRUE)
+for(g in genes){
+  ana_gene[is.na(get(g)), (g) := 0L]
+}
+
+lapply(genes, function(g) table(ana_gene[[g]]))
+
+gene_main_res <- rbindlist(lapply(genes, function(g){
+  f <- as.formula(paste0("Surv(time,event) ~ pdl1*scale(tmb_log) + ",
+                         g, " + CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED"))
+  fit <- coxph(f, data=ana_gene)
+  s <- summary(fit)
+  idx <- which(rownames(s$coefficients) == g)
+  data.table(
+    gene = g,
+    HR  = exp(s$coefficients[idx,"coef"]),
+    LCL = s$conf.int[idx,"lower .95"],
+    UCL = s$conf.int[idx,"upper .95"],
+    p   = s$coefficients[idx,"Pr(>|z|)"]
+  )
+}))
+gene_main_res[, p_fdr := p.adjust(p, method="BH")]
+gene_main_res
+
+gene_3way_res <- rbindlist(lapply(genes, function(g){
+  f <- as.formula(paste0("Surv(time,event) ~ pdl1*scale(tmb_log)*", g,
+                         " + CURRENT_AGE_DEID + GENDER + STAGE_HIGHEST_RECORDED"))
+  fit <- coxph(f, data=ana_gene)
+  s <- summary(fit)
+  term <- paste0("pdl1:scale(tmb_log):", g)
+  idx <- which(rownames(s$coefficients) == term)
+  if (length(idx)==0) {
+    return(data.table(gene=g, term=term, HR=NA_real_, LCL=NA_real_, UCL=NA_real_, p=NA_real_))
+  }
+  data.table(
+    gene = g,
+    term = term,
+    HR  = exp(s$coefficients[idx,"coef"]),
+    LCL = s$conf.int[idx,"lower .95"],
+    UCL = s$conf.int[idx,"upper .95"],
+    p   = s$coefficients[idx,"Pr(>|z|)"]
+  )
+}))
+gene_3way_res[, p_fdr := p.adjust(p, method="BH")]
+gene_3way_res
+```
+
+## 9. Save key outputs (optional)
+
+```{r}
+dir.create("outputs", recursive=TRUE, showWarnings=FALSE)
+saveRDS(ana, "outputs/ana_nsclc_pdl1_tmb.rds")
+saveRDS(list(fit_main=fit_main, fit_int=fit_int, fit_miss=fit_miss), "outputs/models.rds")
+```
+
+## 10. Session information
+
+```{r}
+sessionInfo()
+```
